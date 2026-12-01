@@ -186,6 +186,19 @@ function alertTo_(isError) {
   const all = emails_(props_().getProperty('ALERT_TO') || 'shimshi@mhmeats.co.uk').filter(function (e) { return errs.indexOf(e) < 0; });
   return (isError ? all.concat(errs) : all).filter(function (e, i, a) { return a.indexOf(e) === i; }).join(',');
 }
+// Script property NTFY_TOPIC: the ntfy topic the phones subscribe to. Errors ring as urgent; cycle finished / data back are normal.
+function plainAlarm_(info) { return /fill level RZ/i.test(info || '') ? 'Smoke generator out of wood chips' : info; }
+function push_(title, text, urgent) {
+  const topic = props_().getProperty('NTFY_TOPIC');
+  if (!topic) return;
+  try {
+    UrlFetchApp.fetch('https://ntfy.sh/', { method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+      payload: JSON.stringify({ topic: topic, title: title, message: text, priority: urgent ? 5 : 3, tags: [urgent ? 'rotating_light' : 'white_check_mark'],
+        click: 'https://yehudabcode.github.io/deli-planner/smoker.html' }) });
+  } catch (e) {}
+}
+/** Run once from the editor: allows the script to send phone alerts and sends a test alarm. */
+function testPush() { push_('Smoker ALARM test', 'Test from the Deli Planner. If your phone rang, alerts are working.', true); }
 function hm_(iso) { return iso ? String(iso).replace('T', ' ').slice(0, 16) : ''; }
 function saveLive_(live) {
   const sh = liveSheet_();
@@ -205,12 +218,13 @@ function saveLive_(live) {
         '<p>Core max ' + (done.coreMax == null ? '—' : done.coreMax + '°C') + ' · chamber max ' + (done.chMax == null ? '—' : done.chMax + '°C') + '</p>']);
     }
     alarms.forEach(function (a) {
-      if ((prev.alarms || []).indexOf(String(a.id)) < 0) mails.push([true, 'Smoker ALARM: ' + a.info + (a.error ? ' (error ' + a.error + ')' : ''),
+      if ((prev.alarms || []).indexOf(String(a.id)) < 0) mails.push([true, 'Smoker ALARM: ' + plainAlarm_(a.info) + (a.error ? ' (error ' + a.error + ')' : ''),
         '<p>The smoker raised <b>' + esc_(a.info) + '</b>' + (a.error ? ' (error ' + esc_(a.error) + ')' : '') + ' at ' + esc_(hm_(a.start)) + '.</p><p>Someone needs to check it.</p>']);
     });
     if (prev.stale) mails.push([false, 'Smoker data is back', '<p>Readings from Eli\'s PC are coming through again.</p>']);
   }
   p.setProperty('LIVE_STATE', JSON.stringify(state));
+  mails.forEach(function (m) { push_(m[1], m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), m[0]); });
   mails.forEach(function (m) { const to = alertTo_(m[0]); if (!to) return; try { MailApp.sendEmail({ to: to, subject: m[1], htmlBody: m[2] + '<p style="color:#666">Deli Planner smoker alert · live view: https://yehudabcode.github.io/deli-planner/smoker.html</p>' }); } catch (e) {} });
   return { alerts: mails.length };
 }
@@ -228,6 +242,7 @@ function checkLive() {
   const age = live && live.received ? (Date.now() - new Date(live.received).getTime()) / 60000 : 9999;
   if (age > 30 && !state.stale) {
     state.stale = true; p.setProperty('LIVE_STATE', JSON.stringify(state));
+    push_('Smoker: no data from Eli\'s PC', 'No smoker readings for ' + Math.round(age) + ' minutes. Temperatures are not being recorded. Check Eli\'s PC and FOOD.LOG.', true);
     try { MailApp.sendEmail({ to: alertTo_(true), subject: 'Smoker: no data from Eli\'s PC',
       htmlBody: '<p>No smoker readings have arrived for ' + Math.round(age) + ' minutes.</p><p>Eli\'s PC may be off or asleep, or FOOD.LOG closed. <b>Temperatures are not being recorded until it is fixed.</b></p>' }); } catch (e) {}
   }

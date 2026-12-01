@@ -48,12 +48,18 @@ button{font:inherit;font-weight:600;padding:9px 14px;border-radius:6px;border:1p
 .tile .s b{color:var(--ok)}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.chip{font-size:12px;font-weight:700;padding:2px 8px;border-radius:99px;background:var(--ok);color:#fff}
 details{margin-top:12px}summary{cursor:pointer;color:var(--muted);font-size:14px}
+.siren{background:#c62828;color:#fff;border-color:#c62828;animation:fl 1s steps(2) infinite}
+@keyframes fl{50%{background:#7f1010;border-color:#7f1010}}
+.siren b{font:700 22px/1.15 var(--display);display:block;margin-bottom:4px}
+.siren button{display:block;width:100%;margin-top:10px;background:#fff;color:#c62828;border-color:#fff}
+.arm{border-color:var(--warn)}.arm button{display:block;width:100%;background:var(--warn);border-color:var(--warn)}
 dl{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:13px;margin:8px 0 0}dt{color:var(--muted)}dd{margin:0}
 </style>
 </head>
 <body>
 <main>
   <header><h1>Smoker</h1><span class="upd" id="upd"></span></header>
+  <div id="alert"></div>
   <div id="app"><div class="card muted">Loading…</div></div>
   <p class="muted" style="margin-top:18px"><a href="./">Open the planner</a> · <a href="#" id="setup">Settings</a></p>
 </main>
@@ -127,22 +133,61 @@ function render(live){
   $("app").innerHTML=stale+status+tiles+nxt+`<div class="card"><h2>Last 6 hours</h2>${chart(live.series)}</div>`+alarms+recent+dev;
 }
 
-let timer=null;
-async function load(){
-  clearTimeout(timer);
-  const c=getCfg();if(!c.url||!c.key){showSetup();return}
-  try{
-    const r=await fetch(c.url+(c.url.includes("?")?"&":"?")+new URLSearchParams({action:"live",key:c.key}));
-    const j=await r.json();
-    if(!j.ok){showSetup(j.code==="bad_key"?"Device key not accepted.":"The planner refused the request ("+j.code+").");return}
-    if(!j.live){$("app").innerHTML=`<div class="card muted">No smoker data yet. The live feed on Eli's PC hasn't sent anything.</div>`}
-    else render(j.live);
-  }catch(e){$("upd").textContent="can't reach the planner, retrying…"}
-  // refresh every minute only while the page is on screen; it reloads as soon as it is opened again
-  if(!document.hidden)timer=setTimeout(load,60000);
+/* ---- alarm: red flashing card + siren + vibration until someone taps Acknowledge ---- */
+const ACK_KEY="deli.smokerAck";
+function acks(){try{return JSON.parse(localStorage.getItem(ACK_KEY)||"[]")}catch(e){return []}}
+function addAck(k){const a=acks();if(a.indexOf(k)<0)a.push(k);try{localStorage.setItem(ACK_KEY,JSON.stringify(a.slice(-50)))}catch(e){}}
+const plain=info=>/fill level RZ/i.test(info||"")?"Smoke generator out of wood chips":info;
+let actx=null,sirenOn=false,sirenT=null,lastLive=null;
+function unlock(){try{actx=actx||new (window.AudioContext||window.webkitAudioContext)();if(actx.state!=="running")actx.resume().then(drawAlert,()=>{})}catch(e){}}
+function armed(){return !!actx&&actx.state==="running"}
+function beep(len){if(!armed())return;try{const o=actx.createOscillator(),g=actx.createGain(),t=actx.currentTime;o.type="square";o.frequency.setValueAtTime(880,t);o.frequency.setValueAtTime(660,t+len/2);g.gain.value=0.6;o.connect(g);g.connect(actx.destination);o.start(t);o.stop(t+len)}catch(e){}}
+function siren(on){if(on===sirenOn)return;sirenOn=on;clearInterval(sirenT);if(on){const r=()=>{beep(0.8);try{navigator.vibrate&&navigator.vibrate([500,300,500])}catch(e){}};r();sirenT=setInterval(r,1500)}}
+function problems(live){
+  const out=[];if(!live)return out;
+  const age=live.received?(Date.now()-new Date(live.received).getTime())/60000:Infinity;
+  if(age>20)out.push({key:"stale:"+live.received,title:"No data from Eli's PC",text:`Nothing for ${dur(age)}. Temperatures are not being recorded.`});
+  // alarms from the last 12 hours, measured on FOOD.LOG's own clock
+  const ref=live.latest&&live.latest.t?local(live.latest.t).getTime():Date.now();
+  (live.alarms||[]).forEach(a=>{if(ref-local(a.start).getTime()<12*3600000)out.push({key:"alarm:"+a.id,title:"SMOKER ALARM: "+plain(a.info),text:`${a.info}${a.error?" (error "+a.error+")":""} at ${hm(a.start)} on ${dm(a.start)}.`})});
+  const ak=acks();return out.filter(p=>ak.indexOf(p.key)<0);
 }
+function drawAlert(){
+  const ps=problems(lastLive);
+  let h=ps.map(p=>`<div class="card siren"><b>${esc(p.title)}</b>${esc(p.text)}<button type="button" data-k="${esc(p.key)}">Acknowledge: someone is on it</button></div>`).join("");
+  if(!armed())h+=`<div class="card arm"><p style="margin:0 0 8px">Alarm sound is off on this device.</p><button type="button" id="armb">Tap to switch on alarm sound</button></div>`;
+  $("alert").innerHTML=h;
+  $("alert").querySelectorAll("[data-k]").forEach(b=>b.onclick=()=>{addAck(b.dataset.k);drawAlert()});
+  const ab=$("armb");if(ab)ab.onclick=()=>{unlock();setTimeout(()=>{beep(0.2);drawAlert()},150)};
+  siren(ps.length>0);
+}
+// any tap on the page switches the sound on (phones only allow sound after a tap)
+document.addEventListener("click",()=>{if(!armed())unlock()},true);
+
+/* ---- refresh: every minute while on screen, straight away when the app is brought back, with a watchdog ---- */
+let timer=null,busy=false,lastOk=0;
+async function load(){
+  const c=getCfg();if(!c.url||!c.key){showSetup();return}
+  if(busy)return;busy=true;clearTimeout(timer);
+  const ctl=window.AbortController?new AbortController():null;const kill=setTimeout(()=>{if(ctl)ctl.abort()},20000);
+  let stop=false;
+  try{
+    const r=await fetch(c.url+(c.url.includes("?")?"&":"?")+new URLSearchParams({action:"live",key:c.key,t:Date.now()}),{cache:"no-store",signal:ctl?ctl.signal:undefined});
+    const j=await r.json();
+    if(!j.ok){stop=true;showSetup(j.code==="bad_key"?"Device key not accepted.":"The planner refused the request ("+j.code+").")}
+    else{lastOk=Date.now();if(!j.live){$("app").innerHTML=`<div class="card muted">No smoker data yet. The live feed on Eli's PC hasn't sent anything.</div>`}else{lastLive=j.live;render(j.live)}drawAlert()}
+  }catch(e){$("upd").textContent="can't reach the planner, retrying…"}
+  finally{clearTimeout(kill);busy=false}
+  if(!stop&&!document.hidden)timer=setTimeout(load,60000);
+}
+setInterval(()=>{
+  if(document.hidden)return;
+  if(!busy&&Date.now()-lastOk>75000)load();
+  if(lastLive&&lastLive.received){const age=(Date.now()-new Date(lastLive.received).getTime())/60000;$("upd").textContent=`updated ${age<1.5?"just now":dur(age)+" ago"}`;drawAlert()}
+},15000);
 $("setup").onclick=e=>{e.preventDefault();showSetup()};
-document.addEventListener("visibilitychange",()=>{if(document.hidden)clearTimeout(timer);else load()});
+document.addEventListener("visibilitychange",()=>{if(document.hidden)clearTimeout(timer);else{load();drawAlert()}});
+["focus","pageshow","online"].forEach(ev=>window.addEventListener(ev,()=>{if(!document.hidden)load()}));
 load();
 </script>
 </body>
