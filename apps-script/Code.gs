@@ -136,7 +136,59 @@ function saveCooks_(cooks) {
     if (i >= 0) { sh.getRange(i + 2, 1, 1, row.length).setValues([row]); updated++; }
     else { sh.appendRow(row); ids.push(String(c.id)); added++; }
   });
+  checkCooks_(cooks);
   return { added: added, updated: updated };
+}
+/* ---------- Core target / hold-time alarm (urgent phone ping + email to the error list) ---------- */
+// FOOD.LOG program name -> product target [core °C, minutes at or above]. First match wins.
+// Not checked: cleaning, pressing, wurst, rauchfleisch, Turkey steam cook, cook smocked chiken, roasting pepper (no agreed target yet).
+const PROGRAM_TARGETS = [
+  [/clean|rins|test\s*smoke|shower|pressed/i, null],
+  [/double/i, 'Double smoked franks', 73, 10],
+  [/frank/i, 'Franks', 72, 6],
+  [/navel/i, 'Navel pastrami', 70, 10],
+  [/pastrami/i, 'Pastrami', 70, 10],
+  [/salt\s*beef|leanside/i, 'Salt beef', 84, 2],
+  [/roast\s*beef/i, 'Roast beef', 72, 2],
+  [/chicken\s*breast/i, 'Chicken breast', 68, 10],
+  [/brat/i, 'Bratwurst', 73, 6],
+  [/salami/i, 'Salami', 73, 6],
+  [/liver/i, 'Liverwurst', 80, 15],
+  [/kielbas/i, 'Kielbasa', 65, 15],
+  [/hungar|krakow/i, 'Hungarian', 60, 45],
+  [/chorizo/i, 'Chorizo', 65, 45]
+];
+function programTarget_(name) {
+  for (let i = 0; i < PROGRAM_TARGETS.length; i++) {
+    const t = PROGRAM_TARGETS[i];
+    if (t[0].test(String(name || ''))) return t[1] ? { label: t[1], core: t[2], hold: t[3] } : null;
+  }
+  return null;
+}
+function coreChecked_() { try { return JSON.parse(props_().getProperty('CORE_CHECKED') || '[]'); } catch (e) { return []; } }
+function setCoreChecked_(a) { props_().setProperty('CORE_CHECKED', JSON.stringify(a.slice(-200))); }
+function coreAlarm_(c, tg, why) {
+  const title = 'Smoker ALARM: ' + c.program + ' below core target';
+  const text = (c.program || '') + ' (finished ' + hm_(c.end) + '): ' + why + '. Target for ' + tg.label + ': core ' + tg.core + '°C for ' + tg.hold + ' min. Probe the product and do not release it until it is checked.';
+  push_(title, text, true);
+  try { MailApp.sendEmail({ to: alertTo_(true), subject: title, htmlBody: '<p>' + esc_(text) + '</p>' }); } catch (e) {}
+}
+/** Called with every hourly sync: checks finished cycles of the last 24 hours against their core target and hold time, once each. */
+function checkCooks_(cooks) {
+  const done = coreChecked_();
+  (cooks || []).forEach(function (c) {
+    if (!c || c.id == null || !c.end || !c.hold) return;
+    const key = String(c.id);
+    if (done.indexOf(key) >= 0) return;
+    done.push(key);
+    if (Date.now() - new Date(String(c.end)).getTime() > 24 * 3600000) return;
+    const tg = programTarget_(c.program);
+    if (!tg) return;
+    const max = num_(c.c2max), held = Number(c.hold[String(tg.core)] || 0);
+    if (max == null || max < tg.core) coreAlarm_(c, tg, 'core only reached ' + (max == null ? '—' : max) + '°C');
+    else if (held < tg.hold) coreAlarm_(c, tg, 'core was at or above ' + tg.core + '°C for only ' + held + ' min');
+  });
+  setCoreChecked_(done);
 }
 function readCooks_(week) {
   const sh = cooksSheet_();
@@ -213,6 +265,11 @@ function saveLive_(live) {
   if (prev) {
     if (prev.running && prev.running !== state.running) {
       const done = cycles.filter(function (c) { return String(c.id) === prev.running; })[0];
+      const tg = done ? programTarget_(done.program) : null;
+      if (done && tg && done.coreMax != null && done.coreMax < tg.core) {
+        const chk = coreChecked_();
+        if (chk.indexOf(String(done.id)) < 0) { chk.push(String(done.id)); setCoreChecked_(chk); coreAlarm_({ program: done.program, end: done.end }, tg, 'core only reached ' + done.coreMax + '°C'); }
+      }
       if (done && !isCleaning_(done.program)) mails.push([false, 'Smoker: ' + done.program + ' finished',
         '<p><b>' + esc_(done.program) + '</b> finished at ' + esc_(hm_(done.end)) + ' (started ' + esc_(hm_(done.start)) + ').</p>' +
         '<p>Core max ' + (done.coreMax == null ? '—' : done.coreMax + '°C') + ' · chamber max ' + (done.chMax == null ? '—' : done.chMax + '°C') + '</p>']);
